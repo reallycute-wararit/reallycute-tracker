@@ -1419,6 +1419,33 @@
         globalThis.__summaryFromDiff = summaryFromDiff;
         globalThis.__diffEmpty = diffEmpty;
         globalThis.__actorName = actorName;
+        // ตอนเปิดหน้า: ใช้ข้อมูลคลาวด์เป็นหลักเสมอ ดันของในเครื่องขึ้นเฉพาะตอนคลาวด์ว่าง/เสีย
+        // (เดิมเทียบจำนวนแถว ทำให้แท็บที่เก็บข้อมูลเก่าไว้ทับยอดขายที่ผูกแล้ว — 29 พ.ย. 2026)
+        function bootDecision(cloudValid, cloudCount, localCount) {
+          if (cloudValid && cloudCount > 0) return "cloud";
+          if (localCount > 0) return "push";
+          return "none";
+        }
+        // นับสิ่งที่จะหายถ้าเอา next ไปทับ prev: แถวที่หายไป + การผูกยอดขาย/เครื่องหมาย «ไม่มีใน tracker» ที่ถูกล้าง
+        const AUTO_PUSH_MAX_LOSS = 5;
+        function lossCount(key, prev, next) {
+          const rows = (v) => key === "products" ? (v && Array.isArray(v.list) ? v.list : []) : (Array.isArray(v) ? v : []);
+          const nextById = new Map();
+          rows(next).forEach((r) => { if (r && r.id != null) nextById.set(String(r.id), r); });
+          let removed = 0, unbound = 0;
+          rows(prev).forEach((r) => {
+            if (!r || r.id == null) return;
+            const n = nextById.get(String(r.id));
+            if (!n) { removed++; return; }
+            if (key === "sales") {
+              if (r.productId && !n.productId) unbound++;
+              if (r.noMatch && !n.noMatch) unbound++;
+            }
+          });
+          return { removed: removed, unbound: unbound, total: removed + unbound };
+        }
+        globalThis.__bootDecision = bootDecision;
+        globalThis.__lossCount = lossCount;
         // SYNC_LIB_END
 
         function isSyncData(key, v) {
@@ -1623,6 +1650,24 @@
                 local = toWrite;
                 if (window.__onRemoteData) window.__onRemoteData(key, toWrite, { merged: true });
               }
+              if (Sync.bootstrap[key]) {
+                // ส่งของในเครื่องขึ้นอัตโนมัติ: ห้ามทำให้ข้อมูลบนคลาวด์หายเกิน AUTO_PUSH_MAX_LOSS -> ใช้ของคลาวด์แทนและเตือน
+                const cur = remote || (await fetchSyncRow(key));
+                if (cur && isSyncData(key, cur.value)) {
+                  const loss = lossCount(key, cur.value, toWrite);
+                  if (loss.total > AUTO_PUSH_MAX_LOSS) {
+                    console.warn("auto-push refused", key, loss);
+                    Sync.bootstrap[key] = false;
+                    Sync.dirty[key] = false;
+                    syncRemember(key, cur.value, cur.updated_at);
+                    try { localStorage.setItem(TS_PREFIX + key, cur.updated_at); } catch (e) {}
+                    await storeLocalCopy(key, Sync.local[key]);
+                    if (window.__onRemoteData) window.__onRemoteData(key, Sync.local[key], { merged: false });
+                    window.__setSyncBadge("⚠️ ไม่ส่งข้อมูลในเครื่องขึ้นคลาวด์อัตโนมัติ เพราะจะทำให้ข้อมูลบนคลาวด์หาย " + loss.total + " รายการ — โหลดข้อมูลคลาวด์มาใช้แทนแล้ว", "#7A1E1E", "#FADBD8");
+                    return;
+                  }
+                }
+              }
               const result = await casWrite(key, toWrite, Sync.rev[key] || "");
               if (result.ok) {
                 const beforeBase = Sync.base[key];
@@ -1777,8 +1822,9 @@
           const cloudCount = countOf(cloudVal);
           const localVal = row.key === "products" ? ProductStore.cache : readLocal(lsKey);
           const localCount = countOf(localVal);
-          if (cloudCount >= localCount && cloudCount > 0) {
-            // คลาวด์มีข้อมูลจริงเท่ากันหรือมากกว่า -> ใช้ของคลาวด์
+          const bootPick = bootDecision(isSyncData(row.key, cloudVal), cloudCount, localCount);
+          if (bootPick === "cloud") {
+            // คลาวด์มีข้อมูลและใหม่กว่าที่เครื่องนี้ซิงก์ล่าสุด -> ใช้ของคลาวด์เสมอ ทิ้งสำเนาในเครื่อง (ไม่ตัดสินจากจำนวนแถว)
             // เก็บลงเครื่อง; ถ้าเก็บไม่สำเร็จ (พื้นที่เต็ม) ให้ใช้ข้อมูลคลาวด์ในหน่วยความจำต่อ และไม่ตีตราว่าซิงก์แล้ว
             let stored = true;
             if (row.key === "products") {
@@ -1791,8 +1837,8 @@
             if (stored) { window.__storageWarn(lsKey, null); try { localStorage.setItem(TS_PREFIX + row.key, row.updated_at); } catch (e) {} }
             else window.__storageWarn(lsKey, STORAGE_FULL_MSG);
             if (isSyncData(row.key, cloudVal)) syncRemember(row.key, row.key === "products" ? ProductStore.cache : ((window.__tukaMem && window.__tukaMem[lsKey]) || cloudVal), row.updated_at);
-          } else if (localCount > 0) {
-            // ในเครื่องมีข้อมูลจริงมากกว่า (เช่น คลาวด์ยังว่างเปล่าจากตอนตั้งค่าครั้งแรก) -> ดันของในเครื่องขึ้นคลาวด์แทน กันไม่ให้ข้อมูลจริงหาย
+          } else if (bootPick === "push") {
+            // คลาวด์ว่าง/ข้อมูลเสีย (เช่น ตอนตั้งค่าครั้งแรก) -> ดันของในเครื่องขึ้นคลาวด์แทน กันไม่ให้ข้อมูลจริงหาย
             const cloudOk = isSyncData(row.key, cloudVal) && cloudCount > 0;
             syncRemember(row.key, cloudOk ? cloudVal : localVal, row.updated_at);
             if (cloudOk) Sync.local[row.key] = localVal;
